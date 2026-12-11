@@ -4,6 +4,7 @@ export { partListUnionToString } from '../core/m31aRequest.js';
 import { partListUnionToString } from '../core/m31aRequest.js';
 import { type HistoryTurn } from '../core/agentChatHistory.js';
 import { deriveStableId } from './cryptoUtils.js';
+import { appendInterruptionMarkerToParts } from './historyHardening.js';
 
 /**
  * Ensures that all function calls and responses in a chat history have stable IDs.
@@ -170,7 +171,25 @@ export function convertSessionToClientHistory(
       });
     } else if (msg.type === 'm31a') {
       seenFunctionResponseIds.clear();
-      const modelParts: Part[] = [];
+      // Incremental-persistence lifecycle: a text-only turn whose latest
+      // attempt did not complete (interrupted/cancelled/failed/superseded/
+      // still-streaming in a not-yet-recovered journal) is restored as a
+      // model turn carrying its received partial text plus an explicit
+      // interruption marker (below). Dropping it instead would silently
+      // discard resumable progress and coalesce the originating user
+      // prompt with the follow-up "Continue" turn into one user turn.
+      // Legacy records without turnStatus are unaffected. Turns carrying
+      // tool calls keep their existing path so their (possibly synthesized
+      // interrupted) function responses keep pairing valid.
+      const turnStatus = 'turnStatus' in msg ? msg.turnStatus : undefined;
+      const hasExecutableToolCalls = (msg.toolCalls ?? []).some(
+        (tc) => !tc.isExternalReadOnly,
+      );
+      const isInterruptedTextOnly =
+        turnStatus !== undefined &&
+        turnStatus !== 'completed' &&
+        !hasExecutableToolCalls;
+      let modelParts: Part[] = [];
 
       const contentParts = msg.content ? ensurePartArray(msg.content) : [];
       const hasCallsInContent = contentParts.some((p) => !!p.functionCall);
@@ -212,6 +231,14 @@ export function convertSessionToClientHistory(
             });
           }
         }
+      }
+
+      if (isInterruptedTextOnly) {
+        // Annex the interruption marker (no-op when the in-process
+        // preservation already recorded it in the turn content). An
+        // interrupted turn with no received text restores as a
+        // placeholder-only model turn rather than vanishing.
+        modelParts = appendInterruptionMarkerToParts(modelParts);
       }
 
       if (modelParts.length > 0) {

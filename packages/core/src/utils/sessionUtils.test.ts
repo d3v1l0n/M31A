@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { convertSessionToClientHistory } from './sessionUtils.js';
+import { INTERRUPTED_RESPONSE_PLACEHOLDER } from './historyHardening.js';
 import { type ConversationRecord } from '../services/chatRecordingService.js';
 import { CoreToolCallStatus } from '../scheduler/types.js';
 
@@ -699,5 +700,192 @@ describe('convertSessionToClientHistory', () => {
         },
       },
     ]);
+  });
+
+  it.each([
+    'interrupted',
+    'cancelled',
+    'failed',
+    'superseded',
+    'streaming',
+  ] as const)(
+    'includes a text-only %s assistant turn in model history with an interruption marker',
+    (turnStatus) => {
+      const messages: ConversationRecord['messages'] = [
+        {
+          id: 'msg1',
+          type: 'user',
+          timestamp: '2024-01-01T10:00:00Z',
+          content: 'Do the thing',
+        },
+        {
+          id: 'msg2',
+          type: 'm31a',
+          timestamp: '2024-01-01T10:00:05Z',
+          content: 'partial answer that never completed',
+          turnStatus,
+          turnId: 'msg2',
+          attemptId: 'attempt-1',
+          attemptIndex: 0,
+        },
+        {
+          id: 'msg3',
+          type: 'user',
+          timestamp: '2024-01-01T10:01:00Z',
+          content: 'Continue please',
+        },
+      ];
+
+      const history = convertSessionToClientHistory(messages);
+
+      // The incomplete model turn is restored with its partial text plus
+      // an interruption marker, so the originating prompt and "Continue"
+      // stay separate turns instead of coalescing into one user turn.
+      expect(history.map((h) => h.id)).toEqual(['msg1', 'msg2', 'msg3']);
+      expect(history[1].content.role).toBe('model');
+      const markerText = history[1].content.parts?.[0]?.text ?? '';
+      expect(markerText).toContain('partial answer that never completed');
+      expect(markerText).toContain(INTERRUPTED_RESPONSE_PLACEHOLDER);
+    },
+  );
+
+  it('restores an interrupted turn with no received text as a placeholder-only model turn', () => {
+    const messages: ConversationRecord['messages'] = [
+      {
+        id: 'msg1',
+        type: 'user',
+        timestamp: '2024-01-01T10:00:00Z',
+        content: 'Do the thing',
+      },
+      {
+        id: 'msg2',
+        type: 'm31a',
+        timestamp: '2024-01-01T10:00:05Z',
+        content: '',
+        turnStatus: 'failed',
+        turnId: 'msg2',
+        attemptId: 'attempt-1',
+        attemptIndex: 0,
+      },
+      {
+        id: 'msg3',
+        type: 'user',
+        timestamp: '2024-01-01T10:01:00Z',
+        content: 'Continue please',
+      },
+    ];
+
+    const history = convertSessionToClientHistory(messages);
+
+    expect(history.map((h) => h.id)).toEqual(['msg1', 'msg2', 'msg3']);
+    expect(history[1].content).toEqual({
+      role: 'model',
+      parts: [{ text: INTERRUPTED_RESPONSE_PLACEHOLDER }],
+    });
+  });
+
+  it('does not double-annex the marker when in-process preservation already recorded it', () => {
+    const markedText = `partial progress\n\n${INTERRUPTED_RESPONSE_PLACEHOLDER} (cause: failed: provider stream dropped)`;
+    const messages: ConversationRecord['messages'] = [
+      {
+        id: 'msg1',
+        type: 'user',
+        timestamp: '2024-01-01T10:00:00Z',
+        content: 'Do the thing',
+      },
+      {
+        id: 'msg2',
+        type: 'm31a',
+        timestamp: '2024-01-01T10:00:05Z',
+        content: [{ text: markedText }],
+        turnStatus: 'failed',
+        turnId: 'msg2',
+        attemptId: 'attempt-1',
+        attemptIndex: 0,
+      },
+      {
+        id: 'msg3',
+        type: 'user',
+        timestamp: '2024-01-01T10:01:00Z',
+        content: 'Continue please',
+      },
+    ];
+
+    const history = convertSessionToClientHistory(messages);
+
+    expect(history.map((h) => h.id)).toEqual(['msg1', 'msg2', 'msg3']);
+    const restoredText = history[1].content.parts?.[0]?.text ?? '';
+    expect(restoredText).toBe(markedText);
+    expect(restoredText.split(INTERRUPTED_RESPONSE_PLACEHOLDER)).toHaveLength(
+      2,
+    );
+  });
+
+  it('keeps a completed assistant turn and legacy turns without status', () => {
+    const messages: ConversationRecord['messages'] = [
+      {
+        id: 'msg1',
+        type: 'user',
+        timestamp: '2024-01-01T10:00:00Z',
+        content: 'First',
+      },
+      {
+        id: 'msg2',
+        type: 'm31a',
+        timestamp: '2024-01-01T10:00:05Z',
+        content: 'completed answer',
+        turnStatus: 'completed',
+      },
+      {
+        id: 'msg3',
+        type: 'user',
+        timestamp: '2024-01-01T10:01:00Z',
+        content: 'Second',
+      },
+      {
+        // Legacy record: no turnStatus. Must not be reinterpreted.
+        id: 'msg4',
+        type: 'm31a',
+        timestamp: '2024-01-01T10:01:05Z',
+        content: 'legacy answer',
+      },
+    ];
+
+    const history = convertSessionToClientHistory(messages);
+    expect(history.map((h) => h.id)).toEqual(['msg1', 'msg2', 'msg3', 'msg4']);
+  });
+
+  it('keeps an interrupted turn that carries tool calls so responses stay paired', () => {
+    const messages: ConversationRecord['messages'] = [
+      {
+        id: 'msg1',
+        type: 'user',
+        timestamp: '2024-01-01T10:00:00Z',
+        content: 'Run it',
+      },
+      {
+        id: 'msg2',
+        type: 'm31a',
+        timestamp: '2024-01-01T10:00:05Z',
+        content: 'running now',
+        turnStatus: 'interrupted',
+        toolCalls: [
+          {
+            id: 'call-1',
+            name: 'read_file',
+            args: { path: 'a.txt' },
+            status: CoreToolCallStatus.Executing,
+            timestamp: '2024-01-01T10:00:05Z',
+          },
+        ],
+      },
+    ];
+
+    const history = convertSessionToClientHistory(messages);
+    expect(history.map((h) => h.id)).toEqual(['msg1', 'msg2', 'msg2_response']);
+    const responsePart = history[2].content.parts?.[0];
+    expect(responsePart?.functionResponse?.response).toMatchObject({
+      error: 'Operation interrupted or cancelled.',
+    });
   });
 });

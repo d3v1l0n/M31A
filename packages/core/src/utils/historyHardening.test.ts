@@ -3,6 +3,11 @@ import {
   hardenHistory,
   SYNTHETIC_THOUGHT_SIGNATURE,
   INTERRUPTED_RESPONSE_PLACEHOLDER,
+  formatInterruptedResponsePlaceholder,
+  isInterruptedResponsePlaceholder,
+  hasInterruptionMarker,
+  buildInterruptedAssistantText,
+  appendInterruptionMarkerToParts,
   SYNTHETIC_BINARY_ACK_TEXT,
   isEmptyTextOnlyPart,
   scrubContents,
@@ -11,6 +16,98 @@ import {
 import type { HistoryTurn } from '../core/agentChatHistory.js';
 import { deriveStableId } from './cryptoUtils.js';
 import type { Part, Content } from '@m31a/genai';
+
+describe('interrupted response placeholder helpers', () => {
+  it('formats the bare placeholder when no cause is given', () => {
+    expect(formatInterruptedResponsePlaceholder()).toBe(
+      INTERRUPTED_RESPONSE_PLACEHOLDER,
+    );
+    expect(formatInterruptedResponsePlaceholder('  ')).toBe(
+      INTERRUPTED_RESPONSE_PLACEHOLDER,
+    );
+  });
+
+  it('appends a single-line cause suffix when given', () => {
+    expect(
+      formatInterruptedResponsePlaceholder(
+        'failed (NO_FINISH_REASON):\nstream died',
+      ),
+    ).toBe(
+      `${INTERRUPTED_RESPONSE_PLACEHOLDER} (cause: failed (NO_FINISH_REASON): stream died)`,
+    );
+  });
+
+  it('recognizes bare and cause-suffixed placeholders only', () => {
+    expect(
+      isInterruptedResponsePlaceholder(INTERRUPTED_RESPONSE_PLACEHOLDER),
+    ).toBe(true);
+    expect(
+      isInterruptedResponsePlaceholder(
+        formatInterruptedResponsePlaceholder('cancelled: aborted'),
+      ),
+    ).toBe(true);
+    expect(isInterruptedResponsePlaceholder('some other model text')).toBe(
+      false,
+    );
+    expect(
+      isInterruptedResponsePlaceholder(
+        `${INTERRUPTED_RESPONSE_PLACEHOLDER} trailing prose`,
+      ),
+    ).toBe(false);
+  });
+
+  it('annexes the marker to partial text and is idempotent', () => {
+    const marked = buildInterruptedAssistantText(
+      'step 1 done',
+      'failed: provider stream dropped',
+    );
+    expect(marked).toBe(
+      `step 1 done\n\n${INTERRUPTED_RESPONSE_PLACEHOLDER} (cause: failed: provider stream dropped)`,
+    );
+    expect(buildInterruptedAssistantText(marked, 'cancelled: later')).toBe(
+      marked,
+    );
+    expect(hasInterruptionMarker(marked)).toBe(true);
+    expect(hasInterruptionMarker('step 1 done')).toBe(false);
+  });
+
+  it('builds a placeholder-only text when no partial output was received', () => {
+    expect(buildInterruptedAssistantText('')).toBe(
+      INTERRUPTED_RESPONSE_PLACEHOLDER,
+    );
+    expect(buildInterruptedAssistantText('', 'cancelled: aborted')).toBe(
+      `${INTERRUPTED_RESPONSE_PLACEHOLDER} (cause: cancelled: aborted)`,
+    );
+  });
+
+  it('annexes the marker to the last visible-text part without mutating input', () => {
+    const parts: Part[] = [
+      { text: 'thinking', thought: true },
+      { text: 'partial answer' },
+    ];
+    const result = appendInterruptionMarkerToParts(parts);
+    expect(result).toEqual([
+      { text: 'thinking', thought: true },
+      {
+        text: `partial answer\n\n${INTERRUPTED_RESPONSE_PLACEHOLDER}`,
+      },
+    ]);
+    expect(parts[1].text).toBe('partial answer');
+    expect(appendInterruptionMarkerToParts(result)).toEqual(result);
+  });
+
+  it('appends a placeholder part when a turn has no visible text', () => {
+    expect(
+      appendInterruptionMarkerToParts([{ text: 'x', thought: true }]),
+    ).toEqual([
+      { text: 'x', thought: true },
+      { text: INTERRUPTED_RESPONSE_PLACEHOLDER },
+    ]);
+    expect(appendInterruptionMarkerToParts([])).toEqual([
+      { text: INTERRUPTED_RESPONSE_PLACEHOLDER },
+    ]);
+  });
+});
 
 describe('hardenHistory', () => {
   it('should return an empty array if input is empty', () => {
