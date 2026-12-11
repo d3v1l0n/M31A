@@ -24,11 +24,17 @@ import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import { debugLogger } from '../utils/debugLogger.js';
 import { coreEvents } from '../utils/events.js';
 import {
+  resolveToolCallingCapabilityForModel,
+  toolCallingCapabilityAllowsAskUser,
+  type ToolCallingCapability,
+} from '../prompts/clarification.js';
+import {
   DISCOVERED_TOOL_PREFIX,
   TOOL_LEGACY_ALIASES,
   getToolAliases,
   WRITE_FILE_TOOL_NAME,
   EDIT_TOOL_NAME,
+  ASK_USER_TOOL_NAME,
   UPDATE_TOPIC_TOOL_NAME,
   ENTER_PLAN_MODE_TOOL_NAME,
   EXIT_PLAN_MODE_TOOL_NAME,
@@ -654,8 +660,45 @@ export class ToolRegistry {
    * @param modelId Optional model identifier to get model-specific schemas.
    * @returns An array of FunctionDeclarations.
    */
+  /**
+   * Tool-calling capability for the exact model receiving declarations.
+   * Prefers `Config.resolveModelToolCallingCapability` (configured-model
+   * match + catalogue evidence + fallback target). Test doubles without
+   * that method fall back to the same rule against their stubs: configured
+   * capabilities count only for the model they were recorded for, and a
+   * model that differs from the active model is `unknown`, never assumed
+   * supported. Declaration policy for `unknown` keeps `ask_user` declared
+   * (see `toolCallingCapabilityAllowsAskUser`); only explicit
+   * `unsupported` withholds it, and only `ask_user` is ever withheld here.
+   */
+  getToolCallingCapabilityForModel(modelId?: string): ToolCallingCapability {
+    try {
+      if (typeof this.config.resolveModelToolCallingCapability === 'function') {
+        return this.config.resolveModelToolCallingCapability(modelId);
+      }
+      const generatorConfig =
+        typeof this.config.getContentGeneratorConfig === 'function'
+          ? this.config.getContentGeneratorConfig()
+          : undefined;
+      const activeModel =
+        typeof this.config.getActiveModel === 'function'
+          ? this.config.getActiveModel()
+          : undefined;
+      return resolveToolCallingCapabilityForModel({
+        effectiveModel: modelId ?? activeModel,
+        configuredModel: generatorConfig?.model,
+        configuredCapabilities: generatorConfig?.modelCapabilities,
+      });
+    } catch {
+      return 'unknown';
+    }
+  }
+
   getFunctionDeclarations(modelId?: string): FunctionDeclaration[] {
     const isPlanMode = this.config.getApprovalMode() === ApprovalMode.PLAN;
+    const askUserAvailable = toolCallingCapabilityAllowsAskUser(
+      this.getToolCallingCapabilityForModel(modelId),
+    );
 
     const declarations: FunctionDeclaration[] = [];
     const seenNames = new Set<string>();
@@ -671,6 +714,10 @@ export class ToolRegistry {
           : tool.name;
 
       if (seenNames.has(toolName)) {
+        return;
+      }
+
+      if (!askUserAvailable && toolName === ASK_USER_TOOL_NAME) {
         return;
       }
 
@@ -720,8 +767,14 @@ export class ToolRegistry {
     toolNames: string[],
     modelId?: string,
   ): FunctionDeclaration[] {
+    const askUserAvailable = toolCallingCapabilityAllowsAskUser(
+      this.getToolCallingCapabilityForModel(modelId),
+    );
     const declarations: FunctionDeclaration[] = [];
     for (const name of toolNames) {
+      if (!askUserAvailable && name === ASK_USER_TOOL_NAME) {
+        continue;
+      }
       const tool = this.getTool(name);
       if (tool) {
         let schema = tool.getSchema(modelId);

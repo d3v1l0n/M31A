@@ -315,6 +315,68 @@ describe('AskUserTool', () => {
       expect(result).toContain("'label' is required");
     });
 
+    it('should return error if option description is empty (no trade-off explanation)', () => {
+      const result = tool.validateToolParams({
+        questions: [
+          {
+            question: 'Which approach?',
+            header: 'Approach',
+            type: QuestionType.CHOICE,
+            options: [
+              { label: 'A', description: '   ' },
+              { label: 'B', description: 'Option B' },
+            ],
+          },
+        ],
+      });
+      expect(result).toContain('non-empty string explaining');
+    });
+
+    it('should return error for duplicate option labels', () => {
+      const result = tool.validateToolParams({
+        questions: [
+          {
+            question: 'Which approach?',
+            header: 'Approach',
+            type: QuestionType.CHOICE,
+            options: [
+              { label: 'Same', description: 'First' },
+              { label: 'same', description: 'Second' },
+            ],
+          },
+        ],
+      });
+      expect(result).toContain('duplicate option label');
+    });
+
+    it('should return error for multiSelect on a non-choice question', () => {
+      const result = tool.validateToolParams({
+        questions: [
+          {
+            question: 'Your name?',
+            header: 'Name',
+            type: QuestionType.TEXT,
+            multiSelect: true,
+          },
+        ],
+      });
+      expect(result).toContain("'multiSelect' is only supported");
+    });
+
+    it('should return error for blank question text', () => {
+      expect(
+        tool.validateToolParams({
+          questions: [
+            {
+              question: '   ',
+              header: 'Approach',
+              type: QuestionType.TEXT,
+            },
+          ],
+        }),
+      ).toContain("'question' is required");
+    });
+
     it('should return error if option is missing description', () => {
       const result = tool.validateToolParams({
         questions: [
@@ -532,12 +594,14 @@ describe('AskUserTool', () => {
       );
       expect(JSON.parse(result.llmContent as string)).toEqual({
         answers: { '0': 'Quick fix (Recommended)' },
+        questions: ['How should we proceed with this task?'],
       });
       expect(result.data).toEqual({
         ask_user: {
           question_types: [QuestionType.CHOICE],
           dismissed: false,
           empty_submission: false,
+          unresolved: false,
           answer_count: 1,
         },
       });
@@ -684,21 +748,32 @@ describe('AskUserTool', () => {
         );
       });
 
-      it('should fall back to a positional label when the header is whitespace-only', async () => {
-        const result = await answerAndExecute(
-          [
-            {
-              question: 'Proceed?',
-              header: '   ',
-              type: QuestionType.YESNO,
-            },
-          ],
-          { '0': 'Yes' },
-        );
+      it('rejects a whitespace-only header at build time', () => {
+        expect(() =>
+          tool.build({
+            questions: [
+              {
+                question: 'Proceed?',
+                header: '   ',
+                type: QuestionType.YESNO,
+              },
+            ],
+          }),
+        ).toThrow(/'header' is required/);
+      });
 
-        expect(result.returnDisplay).toBe(
-          '**User answered:**\n  Q0: Proceed?\n    → Yes',
-        );
+      it('rejects an invalid question type at build time', () => {
+        expect(() =>
+          tool.build({
+            questions: [
+              {
+                question: 'Proceed?',
+                header: 'Confirm',
+                type: 'bogus' as QuestionType,
+              },
+            ],
+          }),
+        ).toThrow(/allowed values|must be one of/);
       });
 
       it('should not crash when an answer value is not a string at runtime', async () => {
@@ -750,12 +825,19 @@ describe('AskUserTool', () => {
       expect(result.returnDisplay).toBe(
         'User submitted without answering questions.',
       );
-      expect(JSON.parse(result.llmContent as string)).toEqual({ answers: {} });
+      // Empty submission stays explicitly unresolved — never an answer.
+      expect(JSON.parse(result.llmContent as string)).toEqual({
+        answers: {},
+        questions: ['Which approach?'],
+        unresolved: true,
+        empty_submission: true,
+      });
       expect(result.data).toEqual({
         ask_user: {
           question_types: [QuestionType.CHOICE],
           dismissed: false,
           empty_submission: true,
+          unresolved: true,
           answer_count: 0,
         },
       });

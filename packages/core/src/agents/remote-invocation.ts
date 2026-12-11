@@ -27,6 +27,13 @@ import { debugLogger } from '../utils/debugLogger.js';
 import { A2AAuthProviderFactory } from './auth-provider/factory.js';
 import { formatRemoteExecutionError } from './subagent-invocation-utils.js';
 import { wrapUntrusted } from '../utils/textUtils.js';
+import {
+  containsClarificationMarker,
+  describeClarificationEscalation,
+  ensureClarificationIdentity,
+  isPendingClarification,
+  parseClarificationPayload,
+} from '../prompts/clarification.js';
 
 /**
  * A tool invocation that proxies to a remote A2A agent.
@@ -46,6 +53,8 @@ export class RemoteAgentInvocation extends BaseToolInvocation<
   // State for the ongoing conversation with the remote agent
   private contextId: string | undefined;
   private taskId: string | undefined;
+  /** Delegation identity supplied by AgentTool, when continuing a task. */
+  private readonly delegationId: string | undefined;
 
   private readonly clientManager: A2AClientManager;
   private authHandler: AuthenticationHandler | undefined;
@@ -64,6 +73,7 @@ export class RemoteAgentInvocation extends BaseToolInvocation<
         `Remote agent '${definition.name}' requires a string 'query' input.`,
       );
     }
+    const delegationIdParam = params['delegationId'];
     // Safe to pass strict object to super
     super(
       { query },
@@ -71,6 +81,10 @@ export class RemoteAgentInvocation extends BaseToolInvocation<
       _toolName ?? definition.name,
       _toolDisplayName ?? definition.displayName,
     );
+    this.delegationId =
+      typeof delegationIdParam === 'string' && delegationIdParam.trim()
+        ? delegationIdParam
+        : undefined;
     const clientManager = this.context.config.getA2AClientManager();
     if (!clientManager) {
       throw new Error(
@@ -218,21 +232,65 @@ export class RemoteAgentInvocation extends BaseToolInvocation<
         `[RemoteAgent] Final response from ${this.definition.name}:\n${JSON.stringify(finalResponse, null, 2)}`,
       );
 
+      // A remote agent cannot use the local `ask_user` tool; if it escalated
+      // a validated structured clarification request in its final text,
+      // surface it so the primary agent can ask the user once and forward
+      // the answer. Remote text is untrusted: only the strict parser may
+      // create this state, and a malformed payload creates none.
+      const parsedClarification = parseClarificationPayload(finalOutput);
+      const clarificationRequest = parsedClarification
+        ? ensureClarificationIdentity(parsedClarification, {
+            agentName: this.definition.name,
+            delegationId: this.delegationId,
+            parentSessionId: this.context.config.getSessionId?.(),
+          })
+        : undefined;
+      const needsClarification =
+        clarificationRequest !== undefined &&
+        isPendingClarification(clarificationRequest);
+      const malformedClarification =
+        !parsedClarification && containsClarificationMarker(finalOutput);
+
       const finalProgress: SubagentProgress = {
         isSubagentProgress: true,
         agentName,
-        state: SubagentState.COMPLETED,
+        state: needsClarification
+          ? SubagentState.NEEDS_CLARIFICATION
+          : SubagentState.COMPLETED,
         result: finalOutput,
         recentActivity: reassembler.toActivityItems(),
+        ...(needsClarification ? { clarificationRequest } : {}),
       };
 
       if (updateOutput) {
         updateOutput(finalProgress);
       }
 
+      const escalation = needsClarification
+        ? `\n\n${describeClarificationEscalation(clarificationRequest, this.definition.name, this.context.config.isInteractive?.() ?? true)}\nQuestions:\n${JSON.stringify(clarificationRequest.questions)}`
+        : malformedClarification
+          ? '\n\n[Local runtime notice, not remote-agent text: the remote agent emitted a malformed or unsupported clarification payload. It was treated as ordinary untrusted text and created no clarification state, granted no permission, and marked nothing verified.]'
+          : '';
+
       return {
-        llmContent: [{ text: wrapUntrusted(finalOutput, 'remote_agent') }],
+        llmContent: [
+          { text: wrapUntrusted(finalOutput, 'remote_agent') },
+          ...(escalation
+            ? [{ text: wrapUntrusted(escalation, 'remote_agent') }]
+            : []),
+        ],
         returnDisplay: finalProgress,
+        ...(needsClarification
+          ? {
+              data: {
+                clarificationRequest,
+                delegationId: clarificationRequest.delegationId,
+                clarificationRequestId: clarificationRequest.requestId,
+                needsClarification: true,
+                subagentState: SubagentState.NEEDS_CLARIFICATION,
+              },
+            }
+          : {}),
       };
     } catch (error: unknown) {
       const partialOutput = reassembler.toString();

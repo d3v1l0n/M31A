@@ -8,16 +8,14 @@ export type TaskKind =
   | 'automation'
   | 'security';
 
-export interface TaskProfile {
-  kind: TaskKind;
-  mutatesWorkspace: boolean;
-  mutatesExternalState: boolean;
-  complexity: 'small' | 'moderate' | 'large';
-  risk: 'low' | 'medium' | 'high';
-  ambiguity: 'low' | 'medium' | 'high';
-  verificationDepth: 'targeted' | 'affected' | 'regression';
-  escalationRequired: boolean;
-}
+// NOTE: There is deliberately no TaskProfile runtime type here. No runtime
+// producer ever constructed one for the primary-agent path (the composer
+// accepted it, but no caller supplied it), and clarification state is now
+// tracked where it actually lives: structured requests on agent results,
+// the clarification handoff registry, and ask_user answers in history.
+// The deterministic policy predicate remains `requiresClarification` in
+// clarification.ts. Keeping a dead profile type would imply wiring that
+// does not exist.
 
 export function renderTaskIntelligence(): string {
   return `
@@ -42,5 +40,6 @@ Complexity, risk, and verification depth scale together:
 - Moderate requests use scoped investigation, relevant specification/ADR checks when initialized, and affected-area verification.
 - Large, cross-cutting, destructive, architectural, or uncertain requests use Engineering Workspace consultation (when initialized), deeper planning, and broader verification.
 - For an approved plan, treat it as the authorized implementation scope and preserve it.
+- Apply the Universal Clarification Protocol: when ambiguity is medium/high and a material decision blocks implementation, clarify (or escalate/block) before dependent work; when ambiguity is low or the detail is minor and reversible, investigate or choose a recorded default instead.
 `.trim();
 }

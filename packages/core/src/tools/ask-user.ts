@@ -44,9 +44,33 @@ export class AskUserTool extends BaseDeclarativeTool<
       return 'At least one question is required.';
     }
 
+    if (!Array.isArray(params.questions)) {
+      return "'questions' must be an array of questions.";
+    }
+
     for (let i = 0; i < params.questions.length; i++) {
       const q = params.questions[i];
+      if (!q || typeof q !== 'object') {
+        return `Question ${i + 1}: must be an object with 'question' and 'header'.`;
+      }
       const questionType = q.type;
+
+      if (!q.question || typeof q.question !== 'string' || !q.question.trim()) {
+        return `Question ${i + 1}: 'question' is required and must be a non-empty string.`;
+      }
+      if (!q.header || typeof q.header !== 'string' || !q.header.trim()) {
+        return `Question ${i + 1}: 'header' is required and must be a non-empty string.`;
+      }
+      if (
+        questionType !== QuestionType.CHOICE &&
+        questionType !== QuestionType.TEXT &&
+        questionType !== QuestionType.YESNO
+      ) {
+        return `Question ${i + 1}: 'type' must be one of 'choice', 'text', or 'yesno'.`;
+      }
+      if (q.multiSelect === true && questionType !== QuestionType.CHOICE) {
+        return `Question ${i + 1}: 'multiSelect' is only supported for type='choice'.`;
+      }
 
       // Validate that 'choice' type has options
       if (questionType === QuestionType.CHOICE) {
@@ -71,10 +95,19 @@ export class AskUserTool extends BaseDeclarativeTool<
           }
           if (
             opt.description === undefined ||
-            typeof opt.description !== 'string'
+            typeof opt.description !== 'string' ||
+            !opt.description.trim()
           ) {
-            return `Question ${i + 1}, option ${j + 1}: 'description' is required and must be a string.`;
+            return `Question ${i + 1}, option ${j + 1}: 'description' is required and must be a non-empty string explaining the option's consequences or trade-offs.`;
           }
+        }
+        const seenLabels = new Set<string>();
+        for (let j = 0; j < q.options.length; j++) {
+          const normalized = q.options[j].label.trim().toLowerCase();
+          if (seenLabels.has(normalized)) {
+            return `Question ${i + 1}, option ${j + 1}: duplicate option label '${q.options[j].label}'. Options must be meaningfully distinct.`;
+          }
+          seenLabels.add(normalized);
         }
       }
     }
@@ -202,6 +235,7 @@ export class AskUserInvocation extends BaseToolInvocation<
         question_types: questionTypes,
         dismissed: false,
         empty_submission: !hasAnswers,
+        unresolved: !hasAnswers,
         answer_count: answerEntries.length,
       },
     };
@@ -235,7 +269,16 @@ export class AskUserInvocation extends BaseToolInvocation<
       : 'User submitted without answering questions.';
 
     return {
-      llmContent: JSON.stringify({ answers: this.userAnswers }),
+      // Include the question text with the answers so an answer never becomes
+      // an orphaned index after compaction/masking: answers are authoritative
+      // requirements and must remain interpretable for the rest of the task.
+      // An empty submission is explicitly UNRESOLVED (not an answer): the
+      // questions stay open and must not be treated as decided.
+      llmContent: JSON.stringify({
+        answers: this.userAnswers,
+        questions: this.params.questions.map((q) => q.question),
+        ...(hasAnswers ? {} : { unresolved: true, empty_submission: true }),
+      }),
       returnDisplay,
       data: metrics,
     };
