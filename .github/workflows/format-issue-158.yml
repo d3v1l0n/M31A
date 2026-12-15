@@ -1,4 +1,4 @@
-name: Temporary issue 158 formatter
+name: Temporary issue 158 formatter (second pass)
 
 on:
   push:
